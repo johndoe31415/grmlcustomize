@@ -1,6 +1,6 @@
 #!/usr/bin/python3
 #	grmlcustomize - Customize ISO images for the GRML Linux distribution
-#	Copyright (C) 2019-2025 Johannes Bauer
+#	Copyright (C) 2019-2026 Johannes Bauer
 #
 #	This file is part of grmlcustomize.
 #
@@ -22,9 +22,10 @@
 
 import os
 import sys
+import contextlib
 import subprocess
-import tempfile
 from FriendlyArgumentParser import FriendlyArgumentParser
+from WorkDir import WorkDir
 
 class GrmlCustomizer():
 	def __init__(self, args):
@@ -32,112 +33,73 @@ class GrmlCustomizer():
 		self._tempdir = None
 
 	@property
-	def iso_dir(self):
-		return self._tempdir + "/iso"
+	def base_dir(self):
+		return os.path.realpath(os.path.dirname(__file__)) + "/"
 
 	@property
-	def iso_ro_dir(self):
-		return self._tempdir + "/iso_ro"
+	def overlay_root_dir(self):
+		return f"{self.base_dir}overlay_root/"
 
 	@property
-	def rootfs_dir(self):
-		return self._tempdir + "/rootfs"
-
-	@property
-	def squashfs_file(self):
-		return f"{self.iso_dir}/live/{self._args.grml_internal_name}/{self._args.grml_internal_name}.squashfs"
-
-	@property
-	def temp_squashfs_file(self):
-		return self._tempdir + "temporary.squashfs"
+	def overlay_dir(self):
+		return f"{self.base_dir}overlay/"
 
 	@property
 	def config_dir(self):
-		return os.path.realpath(self._args.config_dir)
+		return f"{self.base_dir}config/"
 
-	def _log(self, logstr):
-		if self._args.verbose >= 1:
-			print(logstr, file = sys.stderr)
 
-	def _execute(self, cmd):
-		if self._args.verbose >= 2:
-			print(" ".join(cmd))
-		subprocess.check_call(cmd)
+	def _update_overlay_root_jbin(self):
+		usr_dir = f"{self.overlay_root_dir}usr/"
+		jbin_dir = f"{usr_dir}jbin/"
+		if not os.path.isdir(jbin_dir):
+			with WorkDir(usr_dir):
+				subprocess.run([ "git", "clone", "https://github.com/johndoe31415/jbin" ], check = True)
+		else:
+			with WorkDir(jbin_dir):
+				subprocess.run([ "git", "pull" ], check = True)
 
-	def _recreate_iso(self):
-		self._log("Recreating ISO image from %s to %s" % (self.iso_dir, self._args.out_iso))
-		cmd = [ "xorriso", "-as", "mkisofs" ]
-		cmd += [ "-o", self._args.out_iso, "-J", "-r", "-l", "-input-charset", "utf-8" ]
-		cmd += [ "-no-emul-boot", "-boot-load-size", "4", "-boot-info-table", "-b", "boot/isolinux/isolinux.bin", "-c", "boot/isolinux/boot.cat" ]
-		cmd += [ "-isohybrid-mbr", self.rootfs_dir + "/usr/lib/ISOLINUX/isohdpfx.bin", "-eltorito-alt-boot", "-e", "boot/efi.img", "-no-emul-boot", "-isohybrid-gpt-basdat" ]
-		cmd += [ "-no-pad" ]
-		cmd += [ self.iso_dir ]
-		self._execute(cmd)
+	def _create_overlay_root_config_bz2(self):
+		pass
+		subprocess.run([ "tar", "cfvj", f"{self.overlay_dir}config.tbz", "--owner=0", "--group=0", "-C", self.overlay_root_dir, "." ], check = True)
 
-	def _repack_squashfs(self):
-		os.unlink(self.squashfs_file)
-		self._log("Repacking SquashFS %s into %s" % (self.rootfs_dir, self.temp_squashfs_file))
-		self._execute([ "mksquashfs", self.rootfs_dir, self.temp_squashfs_file, "-comp", self._args.compression ])
-		os.rename(self.temp_squashfs_file, self.squashfs_file)
-		self._recreate_iso()
+	def _update_overlay_root(self):
+		self._update_overlay_root_jbin()
+		self._create_overlay_root_config_bz2()
 
-	def _user_pause(self):
-		if self._args.wait:
-			print("Waiting for user to make changes to: %s" % (self.rootfs_dir))
-			input("Press ENTER to continue...")
-		self._repack_squashfs()
+	def _update_overlay_scripts(self):
+		ssh_key_dir = f"{self.config_dir}/ssh-keys/"
+		ssh_keys = ""
+		for filename in os.listdir(ssh_key_dir):
+			with open(f"{ssh_key_dir}{filename}") as f:
+				ssh_keys += f.read()
+		with open(f"{self.overlay_dir}authorized_keys", "w") as f:
+			f.write(ssh_keys)
 
-	def _execute_hooks(self):
-		for filename in sorted(os.listdir(self._args.hooks)):
-			full_filename = self._args.hooks + "/" + filename
-			mode = os.stat(full_filename).st_mode
-			if os.path.isfile(full_filename) and ((mode & 0o500) == 0o500):
-				# It's a file and it's executable
-				self._log("Running hook %s" % (filename))
-				try:
-					self._execute([ full_filename, self.rootfs_dir, self.iso_dir, self.config_dir ])
-				except subprocess.CalledProcessError as e:
-					if self._args.verbose >= 1:
-						print("Error in running hook %s: %s" % (filename, e))
-						input("Pausing to let you debug the issue, press ENTER to continue...")
-					raise
-		self._user_pause()
-
-	def _unpack_squashfs(self):
-		self._log("Unpacking SquashFS %s into %s" % (self.squashfs_file, self.rootfs_dir))
-		self._execute([ "unsquashfs", "-d", self.rootfs_dir, self.squashfs_file ])
-		self._execute_hooks()
-
-	def _copy_iso_to_fs(self):
-		self._execute([ "cp", "-a", self.iso_ro_dir + "/.", self.iso_dir ])
-		self._log("Copying ISO content from %s to %s" % (self.iso_ro_dir, self.iso_dir))
-		self._unpack_squashfs()
-
-	def _mount_iso(self):
-		try:
-			os.makedirs(self.iso_dir)
-			os.makedirs(self.iso_ro_dir)
-			self._log("Mounting ISO image %s at %s" % (self._args.in_iso, self.iso_ro_dir))
-			self._execute([ "mount", "-o", "ro", self._args.in_iso, self.iso_ro_dir ])
-			self._copy_iso_to_fs()
-		finally:
-			self._execute([ "umount", self.iso_ro_dir ])
+	def _create_iso(self):
+		cmd = [ "xorriso" ]
+		cmd += [ "-indev", self._args.in_iso ]
+		cmd += [ "-outdev", self._args.out_iso ]
+		cmd += [ "-map", self.overlay_dir, "/" ]
+		cmd += [ "-boot_image", "any", "replay" ]
+		subprocess.run(cmd, check = True)
 
 	def run(self):
-		with tempfile.TemporaryDirectory(dir = self._args.tempdir, prefix = "grml_") as self._tempdir:
-			self._mount_iso()
+		if (not self._args.force) and os.path.exists(self._args.out_iso):
+			raise FileExistsError(f"Refusing to overwrite: {self._args.out_iso}")
 
+		with contextlib.suppress(FileNotFoundError):
+			os.unlink(self._args.out_iso)
+
+		self._update_overlay_root()
+		self._update_overlay_scripts()
+		self._create_iso()
 
 parser = FriendlyArgumentParser()
-parser.add_argument("--grml-internal-name", metavar = "name", default = "grml-full-amd64", help = "Determines where the SquasFS is found inside GRML. Was 'grml64-full' for previous versions (e.g., 2021.07), now defaults to %(default)s.")
-parser.add_argument("-c", "--config-dir", metavar = "dirname", default = "config", help = "Gives the configuration directory that is passed to hooks. Defaults to %(default)s.")
-parser.add_argument("-p", "--compression", choices = [ "gzip", "xz" ], default = "gzip", help = "Compression to use for SquashFS. gzip is fast, but creates larger images than xz. Defaults to %(default)s, choices are %(choices)s.")
-parser.add_argument("-k", "--hooks", metavar = "dirname", type = str, default = "hooks", help = "Directory in which customization hooks are kept. Defaults to %(default)s.")
-parser.add_argument("-t", "--tempdir", metavar = "dirname", type = str, default = "/tmp", help = "Directory in which temporary files are unpacked. Defaults to %(default)s.")
-parser.add_argument("-w", "--wait", action = "store_true", help = "After applying all hooks, pause for the user to manually change the root tree as they see fit.")
+parser.add_argument("-f", "--force", action = "store_true", help = "Overwrite output file if it already exists.")
 parser.add_argument("-v", "--verbose", action = "count", default = 0, help = "Print more verbose information at each step. Can be specified more than once.")
-parser.add_argument("in_iso", metavar = "in_iso", type = str, help = "Unmodified original GRML ISO input image")
-parser.add_argument("out_iso", metavar = "out_iso", type = str, help = "Customized GRML ISO output image")
+parser.add_argument("in_iso", metavar = "in_iso", help = "Unmodified original GRML ISO input image")
+parser.add_argument("out_iso", metavar = "out_iso", nargs = "?", default = "/tmp/grml-custom.iso", help = "Customized GRML ISO output image. Defaults to %(default)s if omitted")
 args = parser.parse_args(sys.argv[1:])
 
 customizer = GrmlCustomizer(args)

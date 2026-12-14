@@ -37,7 +37,7 @@ chown "$UID_GID" "${ROOT_FS_DIR}/home/grml/.ssh"
 touch "${ROOT_FS_DIR}/home/grml/.ssh/authorized_keys"
 chown "$UID_GID" "${ROOT_FS_DIR}/home/grml/.ssh/authorized_keys"
 
-PUBKEY_FILES="/root/.ssh/id_ed25519.pub /root/.ssh/id_rsa.pub"
+PUBKEY_FILES="/root/.ssh/id_ecdsa.pub /root/.ssh/id_rsa.pub"
 for PUBKEY_FILE in "${CONFIG_DIR}/ssh-keys/"*; do
 	if [ -f "$PUBKEY_FILE" ]; then
 		echo "Installing ssh public key $PUBKEY_FILE"
